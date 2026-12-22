@@ -14,6 +14,14 @@ assert.strictEqual(t.leave.getHours() * 60 + t.leave.getMinutes(), 8 * 60 + 30);
 assert.strictEqual(t.ready.getMinutes(), 50); // 7:50
 assert.strictEqual(t.warn.getMinutes(), 20);
 
+// alarmes: camarim 0 não toca junto com a saída; aviso não toca antes do camarim
+const plan = prep => L.alarmPlan({ ...ev, prep }, cfg, []).map(([k]) => k).join(',');
+assert.strictEqual(plan(40), 'ready,warn,leave');
+assert.strictEqual(plan(0), 'warn,leave');
+assert.strictEqual(plan(5), 'ready,leave');
+assert.strictEqual(plan(10), 'ready,leave');
+assert.strictEqual(plan(11), 'ready,warn,leave');
+
 assert.strictEqual(L.clampCfg('warn', '0', 10), 1);
 assert.strictEqual(L.clampCfg('focus', '', 25), 25);
 assert.strictEqual(L.clampCfg('focus', '50', 25), 50);

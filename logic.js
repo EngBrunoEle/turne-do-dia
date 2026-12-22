@@ -69,6 +69,16 @@ function times(ev, cfg, lateLog) {
   return { at, leave, warn: new Date(leave - cfg.warn * 6e4), ready: new Date(leave - ev.prep * 6e4) };
 }
 
+// Alarmes de um ingresso, em ordem. Sem o do camarim quando ele tocaria junto com a saída (camarim 0),
+// e sem o aviso quando ele tocaria antes ou junto do camarim (camarim menor ou igual ao aviso).
+function alarmPlan(ev, cfg, lateLog) {
+  const tt = times(ev, cfg, lateLog);
+  const hasReady = tt.ready < tt.leave;
+  return ORDER
+    .filter(k => k === 'leave' || (k === 'ready' ? hasReady : !hasReady || tt.warn > tt.ready))
+    .map(k => [k, tt[k]]);
+}
+
 function clampCfg(key, raw, fallback) {
   const v = Math.round(Number(raw));
   if (raw === '' || isNaN(v)) return fallback;
@@ -108,7 +118,7 @@ function sample(now = new Date()) {
   const d = new Date(now); d.setHours(d.getHours() + 3, 0, 0, 0);
   const id = () => Math.random().toString(36).slice(2, 9);
   return {
-    xp: 0, day: dayKey(now), unlocked: {}, look: SIGNATURE, artist: '', photo: null, dayFull: false,
+    xp: 0, day: dayKey(now), unlocked: {}, look: SIGNATURE, artist: '', dayFull: false,
     cfg: { ...DEFAULT_CFG }, lateLog: [], myQuotes: [], focusEnd: null, focusLeft: null,
     bag: ['Chaves', 'Carteira e documentos', 'Celular carregado', 'Fone', 'Garrafinha de água'],
     stats: { tasksDone: 0, focusMin: 0, onTime: 0, late: 0, streak: 1, fullDays: 0, xp: 0 },
@@ -122,4 +132,4 @@ function sample(now = new Date()) {
 }
 
 module.exports = { ERAS, SIGNATURE, XP, DEFAULT_CFG, CFG_LIMITS, ACH, QUOTES, PHRASES, STAGE, ORDER,
-  lvl, unlockedLooks, smartBuffer, times, clampCfg, focusXP, dayKey, rollDay, gain, sample };
+  lvl, unlockedLooks, smartBuffer, times, alarmPlan, clampCfg, focusXP, dayKey, rollDay, gain, sample };

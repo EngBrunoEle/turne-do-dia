@@ -1,20 +1,23 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   View, Text, TextInput, ScrollView, Pressable, Switch, Modal, Image, StyleSheet,
-  KeyboardAvoidingView, Platform, useColorScheme, AppState, Alert,
+  KeyboardAvoidingView, Platform, useColorScheme, AppState, Alert, Linking,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
 import * as ImagePicker from 'expo-image-picker';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import { LinearGradient } from 'expo-linear-gradient';
 import DateTimePicker, { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 import {
   ERAS, SIGNATURE, XP, DEFAULT_CFG, ACH, QUOTES, PHRASES, STAGE, ORDER,
-  lvl, unlockedLooks, smartBuffer, times, clampCfg, focusXP, dayKey, rollDay, gain, sample,
+  lvl, unlockedLooks, smartBuffer, times, alarmPlan, clampCfg, focusXP, dayKey, rollDay, gain, sample,
 } from './logic';
+import { expo as config } from './app.json';
 
 const KEY = 'turne';
+const PHOTO_KEY = 'turne-foto'; // a foto fica separada: o Android não lê um item salvo maior que 2 MB
 const uid = () => Math.random().toString(36).slice(2, 9);
 const pick = a => a[Math.floor(Math.random() * a.length)];
 const hm = d => d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
@@ -37,9 +40,9 @@ async function reschedule(S) {
   for (const ev of S.events) {
     if (ev.status) continue;
     const tt = times(ev, S.cfg, S.lateLog);
-    for (const k of ORDER) {
-      if (tt[k] <= now) continue;
-      await at(tt[k], {
+    for (const [k, when] of alarmPlan(ev, S.cfg, S.lateLog)) {
+      if (when <= now) continue;
+      await at(when, {
         title: `${k === 'warn' ? `Faltam ${S.cfg.warn} min` : STAGE[k][0]} · ${ev.title}`,
         body: pick(PHRASES[k].concat(S.myQuotes)),
         categoryIdentifier: k === 'leave' ? 'leave' : 'alarm', data: { id: ev.id, k },
@@ -58,6 +61,9 @@ async function reschedule(S) {
     await at(new Date(S.focusEnd), { title: 'Sessão gravada!', body: 'Pausa merecida. Volte ao estúdio quando estiver pronta.' }, false);
   }
 }
+// Um reagendamento de cada vez: dois rodando juntos se misturavam e duplicavam ou perdiam alarmes.
+let queue = Promise.resolve();
+const scheduleAll = S => { queue = queue.then(() => reschedule(S)).catch(() => {}); };
 
 export default function App() {
   const dark = useColorScheme() === 'dark';
@@ -66,10 +72,13 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const [alarm, setAlarm] = useState(null); // { id, k }
   const [editing, setEditing] = useState(null); // ingresso aberto no formulário
+  const [photo, setPhoto] = useState(null);
+  const [perm, setPerm] = useState(true); // notificações permitidas; sem isso os alarmes não tocam
   const ref = useRef(null);
   ref.current = S;
+  const toastTimer = useRef(null); // num ref: a tela redesenha a cada segundo e perderia o timer, apagando o aviso novo antes da hora
 
-  const show = msg => { setToast(msg); clearTimeout(show.t); show.t = setTimeout(() => setToast(null), 3000); };
+  const show = msg => { setToast(msg); clearTimeout(toastTimer.current); toastTimer.current = setTimeout(() => setToast(null), 3000); };
   const update = fn => setS(prev => { const next = fn(prev); AsyncStorage.setItem(KEY, JSON.stringify(next)).catch(() => show('Não deu para salvar no aparelho.')); return next; });
   const award = (prev, n, msg) => {
     const g = gain(prev, n);
@@ -89,16 +98,21 @@ export default function App() {
 
   // carregar
   useEffect(() => {
-    AsyncStorage.getItem(KEY).then(raw => {
+    (async () => {
       let s = null;
-      try { s = JSON.parse(raw); } catch {}
+      try { s = JSON.parse(await AsyncStorage.getItem(KEY)); } catch { show('Não consegui ler os dados salvos neste celular.'); }
       s = s || sample();
-      s = { ...sample(), ...s, cfg: { ...DEFAULT_CFG, ...s.cfg } };
+      let foto = await AsyncStorage.getItem(PHOTO_KEY).catch(() => null);
+      if (s.photo) { foto = s.photo; AsyncStorage.setItem(PHOTO_KEY, foto).catch(() => {}); } // versões antigas guardavam a foto junto
+      const { photo: _old, ...rest } = s;
+      s = { ...sample(), ...rest, cfg: { ...DEFAULT_CFG, ...rest.cfg } };
       if (!unlockedLooks(s.xp).some(e => e[1] === s.look)) s.look = SIGNATURE;
+      setPhoto(foto);
       setS(rollDay(s));
       // app aberto pelo toque numa notificação quando estava fechado: o ouvinte abaixo ainda não existia
-      return Notifications.getLastNotificationResponseAsync();
-    }).then(r => r && onResp(r));
+      const r = await Notifications.getLastNotificationResponseAsync().catch(() => null);
+      if (r) onResp(r);
+    })();
     (async () => {
       if (Platform.OS === 'android') { // o Android pede canal criado antes da permissão
         await Notifications.setNotificationChannelAsync('alarmes', {
@@ -108,8 +122,8 @@ export default function App() {
         });
         await Notifications.setNotificationChannelAsync('avisos', { name: 'Avisos', importance: Notifications.AndroidImportance.HIGH });
       }
-      await Notifications.requestPermissionsAsync();
-    })();
+      setPerm((await Notifications.requestPermissionsAsync()).granted);
+    })().catch(() => {});
     Notifications.setNotificationCategoryAsync('alarm', [
       { identifier: 'snooze', buttonTitle: 'Soneca' }, { identifier: 'ok', buttonTitle: 'Estou indo' }]);
     Notifications.setNotificationCategoryAsync('leave', [{ identifier: 'ok', buttonTitle: 'Estou saindo!' }]);
@@ -127,7 +141,7 @@ export default function App() {
 
   // reagendar quando algo que muda os horários mudar
   const sig = S && JSON.stringify([S.events, S.cfg, S.lateLog, S.focusEnd, S.myQuotes]);
-  useEffect(() => { if (S) reschedule(S).catch(() => {}); }, [sig]);
+  useEffect(() => { if (S) scheduleAll(S); }, [sig]);
 
   // relógio: contagens, fim do estúdio e virada de dia
   useEffect(() => {
@@ -139,7 +153,12 @@ export default function App() {
       }
       if (s.day !== dayKey()) update(rollDay);
     }, 1000);
-    const sub = AppState.addEventListener('change', st => { if (st === 'active') setTick(t => t + 1); });
+    // ao voltar para o app (por exemplo, das configurações), confere de novo a permissão
+    const sub = AppState.addEventListener('change', st => {
+      if (st !== 'active') return;
+      setTick(t => t + 1);
+      Notifications.getPermissionsAsync().then(p => setPerm(p.granted)).catch(() => {});
+    });
     return () => { clearInterval(iv); sub.remove(); };
   }, []);
 
@@ -166,7 +185,12 @@ export default function App() {
   const pool = QUOTES.concat(S.myQuotes);
   const buffer = smartBuffer(S.cfg, S.lateLog);
 
-  const setCfg = (k, v) => update(p => ({ ...p, cfg: { ...p.cfg, [k]: k === 'smart' ? v : clampCfg(k, v, p.cfg[k]) }, ...(k === 'focus' ? { focusLeft: null } : {}) }));
+  // devolve o valor que ficou valendo, para o campo mostrar o número já ajustado ao limite
+  const setCfg = (k, v) => {
+    const val = k === 'smart' ? v : clampCfg(k, v, S.cfg[k]);
+    update(p => ({ ...p, cfg: { ...p.cfg, [k]: val }, ...(k === 'focus' ? { focusLeft: null } : {}) }));
+    return val;
+  };
 
   const toggleTask = id => update(p => {
     const tasks = p.tasks.map(t => t.id === id ? { ...t, done: !t.done } : t);
@@ -187,8 +211,17 @@ export default function App() {
   });
 
   const pickPhoto = async () => {
-    const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsEditing: true, aspect: [1, 1], quality: 0.4, base64: true });
-    if (!r.canceled && r.assets[0]?.base64) { update(p => ({ ...p, photo: 'data:image/jpeg;base64,' + r.assets[0].base64 })); show('A estrela entrou no palco!'); }
+    const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsEditing: true, aspect: [1, 1], quality: 1 });
+    if (r.canceled || !r.assets?.[0]) return;
+    try {
+      // 400 px bastam para o círculo do palco e deixam a foto com uns 30 KB
+      const img = await ImageManipulator.manipulate(r.assets[0].uri).resize({ width: 400 }).renderAsync();
+      const { base64 } = await img.saveAsync({ base64: true, compress: 0.7, format: SaveFormat.JPEG });
+      const uri = 'data:image/jpeg;base64,' + base64;
+      await AsyncStorage.setItem(PHOTO_KEY, uri);
+      setPhoto(uri);
+      show('A estrela entrou no palco!');
+    } catch { show('Não consegui usar essa foto. Tente outra.'); }
   };
 
   const focusRunning = !!S.focusEnd;
@@ -210,7 +243,7 @@ export default function App() {
           <LinearGradient colors={[c.accent, c.accent2]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={st.stage}>
             <View style={st.row}>
               <Pressable onPress={pickPhoto} style={st.avatar} accessibilityLabel="Escolher sua foto de estrela">
-                {S.photo ? <Image source={{ uri: S.photo }} style={st.avatarImg} /> : <Text style={st.avatarTxt}>Sua foto</Text>}
+                {photo ? <Image source={{ uri: photo }} style={st.avatarImg} /> : <Text style={st.avatarTxt}>Sua foto</Text>}
               </Pressable>
               <View style={{ flex: 1, gap: 2 }}>
                 <Text style={st.eyebrow}>Era {L.i + 1} de 12{L.next ? ` · faltam ${L.next[0] - S.xp} XP` : ' · turnê completa'}</Text>
@@ -233,6 +266,13 @@ export default function App() {
           </LinearGradient>
 
           <Text style={st.quote}>“{pool[new Date().getDate() % pool.length]}”</Text>
+
+          {!perm && (
+            <Pressable onPress={() => Linking.openSettings()} style={st.alert} accessibilityRole="button">
+              <Text style={st.alertTitle}>Os alarmes estão desligados</Text>
+              <Text style={st.alertTxt}>O app não tem permissão para mandar notificações, então os alarmes não tocam. Toque aqui para abrir as configurações e permitir.</Text>
+            </Pressable>
+          )}
 
           {/* ingressos */}
           <Section title="Ingressos" hint="hora de sair" st={st}>
@@ -368,7 +408,7 @@ export default function App() {
             <Chips st={st} items={S.myQuotes} onRemove={i => update(p => ({ ...p, myQuotes: p.myQuotes.filter((_, k) => k !== i) }))} />
             <AddRow st={st} placeholder="Sua frase favorita" button="Salvar frase" max={140} onAdd={v => { update(p => ({ ...p, myQuotes: [...p.myQuotes, v] })); show('Frase salva no camarim!'); }} />
           </Section>
-          <Text style={[st.note, { textAlign: 'center' }]}>Tudo fica salvo neste iPhone. Os itens com "(exemplo)" podem ser apagados.</Text>
+          <Text style={[st.note, { textAlign: 'center' }]}>Tudo fica salvo neste celular. Os itens com "(exemplo)" podem ser apagados.{'\n'}Versão {config.version}</Text>
         </ScrollView>
       </KeyboardAvoidingView>
 
@@ -403,7 +443,7 @@ function Num({ label, value, onSet, st, dark }) {
   return (
     <View style={{ flexGrow: 1, flexBasis: '45%', gap: 4 }}>
       <Text style={dark ? st.studioNote : st.note}>{label}</Text>
-      <TextInput value={v} onChangeText={setV} onEndEditing={() => onSet(v)} keyboardType="number-pad" returnKeyType="done" style={st.input} />
+      <TextInput value={v} onChangeText={setV} onEndEditing={() => setV(String(onSet(v)))} keyboardType="number-pad" returnKeyType="done" style={st.input} />
     </View>
   );
 }
@@ -450,8 +490,7 @@ function TicketForm({ ticket, onClose, onSave, st, c }) {
   // o Android não tem seletor de data e hora juntos: abre um diálogo para cada
   const pickAndroid = mode => DateTimePickerAndroid.open({
     value: new Date(f.time), mode, is24Hour: true,
-    onChange: (ev, d) => {
-      if (ev.type !== 'set' || !d) return;
+    onValueChange: (_, d) => {
       setF(p => {
         const t = new Date(p.time);
         if (mode === 'date') t.setFullYear(d.getFullYear(), d.getMonth(), d.getDate());
@@ -469,10 +508,10 @@ function TicketForm({ ticket, onClose, onSave, st, c }) {
       <KeyboardAvoidingView style={{ flex: 1, backgroundColor: c.bg }} behavior="padding">
       <ScrollView style={{ backgroundColor: c.bg }} contentContainerStyle={[st.page, { gap: 14 }]} keyboardShouldPersistTaps="handled">
         <Text style={st.h2}>{f.id ? 'Editar ingresso' : 'Novo ingresso'}</Text>
-        <TextInput value={f.title} onChangeText={v => setF({ ...f, title: v })} placeholder="Ex.: Aula de cálculo" placeholderTextColor={st.ph.color} style={st.input} autoFocus={!f.id} />
+        <TextInput value={f.title} onChangeText={v => setF(p => ({ ...p, title: v }))} placeholder="Ex.: Aula de cálculo" placeholderTextColor={st.ph.color} style={st.input} autoFocus={!f.id} />
         {Platform.OS === 'ios'
           ? <DateTimePicker value={new Date(f.time)} mode="datetime" display="inline" locale="pt-BR" minuteInterval={5} accentColor={c.accent}
-              onChange={(_, d) => d && setF({ ...f, time: d.toISOString() })} />
+              onValueChange={(_, d) => d && setF(p => ({ ...p, time: d.toISOString() }))} />
           : <View style={{ gap: 4 }}>
               <Text style={st.note}>Data e hora do compromisso</Text>
               <View style={[st.row, { gap: 8 }]}>
@@ -481,8 +520,8 @@ function TicketForm({ ticket, onClose, onSave, st, c }) {
               </View>
             </View>}
         <View style={[st.row, { gap: 10 }]}>
-          <View style={{ flex: 1, gap: 4 }}><Text style={st.note}>Camarim (se arrumar, min)</Text><TextInput value={f.prep} onChangeText={v => setF({ ...f, prep: v })} keyboardType="number-pad" style={st.input} /></View>
-          <View style={{ flex: 1, gap: 4 }}><Text style={st.note}>Trajeto (min)</Text><TextInput value={f.travel} onChangeText={v => setF({ ...f, travel: v })} keyboardType="number-pad" style={st.input} /></View>
+          <View style={{ flex: 1, gap: 4 }}><Text style={st.note}>Camarim (se arrumar, min)</Text><TextInput value={f.prep} onChangeText={v => setF(p => ({ ...p, prep: v }))} keyboardType="number-pad" style={st.input} /></View>
+          <View style={{ flex: 1, gap: 4 }}><Text style={st.note}>Trajeto (min)</Text><TextInput value={f.travel} onChangeText={v => setF(p => ({ ...p, travel: v }))} keyboardType="number-pad" style={st.input} /></View>
         </View>
         <Btn st={st} title={f.id ? 'Salvar alterações' : 'Emitir ingresso'} onPress={save} />
         <Btn st={st} kind="ghost" title="Voltar" onPress={onClose} />
@@ -602,4 +641,7 @@ const styles = c => StyleSheet.create({
   bagTxt: { color: '#fff', fontWeight: '700', fontSize: 15 },
   toast: { position: 'absolute', left: 16, right: 16, bottom: 64, backgroundColor: c.ink, borderRadius: 14, padding: 14 },
   toastTxt: { color: c.bg, fontWeight: '700', textAlign: 'center' },
+  alert: { backgroundColor: c.bad, borderRadius: 14, padding: 14, gap: 4 },
+  alertTitle: { color: '#fff', fontFamily: display, fontSize: 16 },
+  alertTxt: { color: '#fff', fontSize: 14, lineHeight: 19 },
 });
